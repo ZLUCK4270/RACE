@@ -10,10 +10,12 @@ from mod_library import folder as package_folder,entries as zip_entries
 from mod_components import kept_sha as sha,sha_bytes,under,regular_tree,snapshot,read_ini,save_json,long_path,plain_path
 
 def engine(root):
-    """The game executable: bin/sacredfire.exe on Windows; on Linux bin/sacredfire in a packaged
-    build (BB_PREBUILT, the AppImage), else build.sh's out/sacredfire; the first that exists."""
+    """The game executable: out/sacredfire.exe or bin/sacredfire.exe on Windows (bin first when
+    BB_PREBUILT is set); on Linux bin/sacredfire in a packaged build, else out/sacredfire."""
     root=Path(root)
-    if os.name=='nt':return root/'bin/sacredfire.exe'
+    if os.name=='nt':
+        names=['bin/sacredfire.exe','out/sacredfire.exe'] if os.environ.get('BB_PREBUILT') else ['out/sacredfire.exe','bin/sacredfire.exe']
+        return next((root/n for n in names if (root/n).is_file()),root/names[0])
     names=['bin/sacredfire','out/sacredfire'] if os.environ.get('BB_PREBUILT') else ['out/sacredfire','bin/sacredfire']
     return next((root/n for n in names+['bin/sacredfire.exe'] if (root/n).is_file()),root/names[0])
 
