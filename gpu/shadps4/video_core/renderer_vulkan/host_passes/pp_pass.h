@@ -22,7 +22,16 @@ public:
         // picture as it is) and a brightness factor
         float hdr_peak = 0.0f;
         float hdr_gain = 1.0f;
+        // Neo-Arcade Cyber-Street post-processing (0: bit-exact original path)
+        u32 neo_enabled = 0;
+        float neo_grading = 0.0f;
+        float neo_neon = 0.0f;
+        float neo_nitro = 0.0f;
+        float neo_fuel_alert = 0.0f;
+        float neo_time = 0.0f;
+        float neo_pad = 0.0f;
     };
+    static_assert(sizeof(Settings) == 48, "PostProcessingPass::Settings must match GLSL push constant layout");
 
     void Create(vk::Device device, vk::Format surface_format);
 

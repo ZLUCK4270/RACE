@@ -2,6 +2,7 @@
 //  SPDX-License-Identifier: GPL-2.0-or-later
 
 #include "video_core/renderer_vulkan/host_passes/pp_pass.h"
+#include "bbport_neo_arcade_hud.h"
 
 #include "common/assert.h"
 #include "core/emulator_settings.h"
@@ -249,6 +250,16 @@ void PostProcessingPass::Render(vk::CommandBuffer cmdbuf, vk::ImageView input,
                                  .height = frame.height,
                              },
                          });
+
+    BbNeoArcadeHud::PostProcessParams neo{};
+    BbNeoArcadeHud::FillPostProcess(neo);
+    settings.neo_enabled = neo.enabled;
+    settings.neo_grading = neo.grading_intensity;
+    settings.neo_neon = neo.neon_boost;
+    settings.neo_nitro = neo.nitro_intensity;
+    settings.neo_fuel_alert = neo.fuel_alert;
+    settings.neo_time = neo.time_sec;
+    settings.neo_pad = 0.0f;
 
     cmdbuf.pushDescriptorSetKHR(vk::PipelineBindPoint::eGraphics, *pipeline_layout, 0, set_writes);
     cmdbuf.pushConstants(*pipeline_layout, vk::ShaderStageFlagBits::eFragment, 0, sizeof(Settings),

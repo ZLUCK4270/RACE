@@ -9,10 +9,27 @@
 #include <chrono>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <ctime>
+#include <mutex>
+#include <sys/stat.h>
 
 namespace {
 
 std::atomic<bool> g_preview_enabled{false};
+std::atomic<bool> g_grading_enabled{false};
+std::atomic<float> g_grading_intensity{0.65f};
+std::atomic<float> g_neon_boost{0.55f};
+std::atomic<bool> g_reactive_pulse{true};
+std::atomic<bool> g_pp_user_override{false};
+
+std::mutex g_cfg_mutex;
+bool g_pp_cfg_loaded = false;
+std::time_t g_pp_cfg_checked = 0;
+std::time_t g_pp_cfg_mtime = 0;
+long long g_pp_cfg_size = -1;
+
 const auto g_start_time = std::chrono::steady_clock::now();
 
 constexpr ImU32 kColBg        = IM_COL32(10, 12, 22, 199);   // rgba(10, 12, 22, 0.78)
@@ -29,6 +46,103 @@ inline ImU32 ColRed(int alpha = 255)     { return IM_COL32(255, 46, 76, alpha); 
 float ElapsedSeconds() {
     const auto now = std::chrono::steady_clock::now();
     return std::chrono::duration<float>(now - g_start_time).count();
+}
+
+char* TrimWhitespace(char* s) {
+    while (*s == ' ' || *s == '\t' || *s == '\r' || *s == '\n') ++s;
+    std::size_t len = std::strlen(s);
+    while (len > 0 && (s[len - 1] == ' ' || s[len - 1] == '\t' ||
+                       s[len - 1] == '\r' || s[len - 1] == '\n')) {
+        s[--len] = '\0';
+    }
+    return s;
+}
+
+void LoadPostProcessConfig() {
+    bool enabled = false;
+    float intensity = 0.65f;
+    float neon = 0.55f;
+    bool reactive = true;
+    bool saw_grading_key = false;
+
+    const char* path = std::getenv("BB_CONFIG");
+    FILE* f = (path && *path) ? std::fopen(path, "r") : nullptr;
+    if (f) {
+        char line[512];
+        while (std::fgets(line, sizeof line, f)) {
+            char* p = TrimWhitespace(line);
+            if (!*p || *p == '#' || *p == ';') continue;
+            char* eq = std::strchr(p, '=');
+            if (!eq) continue;
+            *eq = '\0';
+            char* key = TrimWhitespace(p);
+            char* val = TrimWhitespace(eq + 1);
+            if (std::strcmp(key, "neo_arcade_grading") == 0) {
+                saw_grading_key = true;
+                enabled = std::atoi(val) != 0;
+            } else if (std::strcmp(key, "neo_arcade_grading_intensity") == 0) {
+                intensity = std::clamp(static_cast<float>(std::atof(val)), 0.0f, 1.0f);
+            } else if (std::strcmp(key, "neo_arcade_neon_boost") == 0) {
+                neon = std::clamp(static_cast<float>(std::atof(val)), 0.0f, 1.0f);
+            } else if (std::strcmp(key, "neo_arcade_reactive_pulse") == 0) {
+                reactive = std::atoi(val) != 0;
+            }
+        }
+        std::fclose(f);
+    }
+
+    if (!saw_grading_key) {
+        const char* env_g = std::getenv("BB_NEO_ARCADE_GRADING");
+        if (env_g && std::strcmp(env_g, "1") == 0) {
+            enabled = true;
+        }
+    }
+
+    if (!g_pp_user_override.load(std::memory_order_relaxed)) {
+        g_grading_enabled.store(enabled, std::memory_order_relaxed);
+        g_grading_intensity.store(intensity, std::memory_order_relaxed);
+        g_neon_boost.store(neon, std::memory_order_relaxed);
+        g_reactive_pulse.store(reactive, std::memory_order_relaxed);
+    }
+}
+
+void RefreshPostProcessConfig() {
+    if (g_pp_user_override.load(std::memory_order_relaxed)) {
+        return;
+    }
+    const std::time_t now = std::time(nullptr);
+    std::lock_guard<std::mutex> lock{g_cfg_mutex};
+    if (g_pp_cfg_loaded && now == g_pp_cfg_checked) {
+        return;
+    }
+    g_pp_cfg_checked = now;
+
+    const char* path = std::getenv("BB_CONFIG");
+    if (!path || !*path) {
+        if (!g_pp_cfg_loaded) {
+            LoadPostProcessConfig();
+            g_pp_cfg_loaded = true;
+        }
+        return;
+    }
+
+    struct stat st{};
+    if (stat(path, &st) != 0) {
+        if (!g_pp_cfg_loaded) {
+            LoadPostProcessConfig();
+            g_pp_cfg_loaded = true;
+        }
+        return;
+    }
+
+    const long long size = static_cast<long long>(st.st_size);
+    if (g_pp_cfg_loaded && st.st_mtime == g_pp_cfg_mtime && size == g_pp_cfg_size) {
+        return;
+    }
+    g_pp_cfg_mtime = st.st_mtime;
+    g_pp_cfg_size = size;
+    LoadPostProcessConfig();
+    g_pp_cfg_loaded = true;
 }
 
 void BuildSlantedQuad(ImVec2 pts[4], float x, float y, float w, float h, float skew) {
@@ -446,6 +560,76 @@ void DrawMenuSection() {
     ImGui::SameLine();
     ImGui::TextColored(live.speed_scale > 1.01f ? magenta : (live.speed_scale < 0.99f ? red : dim),
                        "%.2fx", live.speed_scale > 0.0f ? live.speed_scale : 1.0f);
+
+    ImGui::Separator();
+    RefreshPostProcessConfig();
+
+    bool grading = g_grading_enabled.load(std::memory_order_relaxed);
+    if (ImGui::Checkbox("Cyber-Street Grading (ON/OFF)", &grading)) {
+        g_grading_enabled.store(grading, std::memory_order_relaxed);
+        g_pp_user_override.store(true, std::memory_order_relaxed);
+    }
+
+    ImGui::SetNextItemWidth(ImGui::GetFontSize() * 12.0f);
+    float intensity = g_grading_intensity.load(std::memory_order_relaxed);
+    if (ImGui::SliderFloat("Grading Intensity", &intensity, 0.0f, 1.0f, "%.2f")) {
+        g_grading_intensity.store(std::clamp(intensity, 0.0f, 1.0f), std::memory_order_relaxed);
+        g_pp_user_override.store(true, std::memory_order_relaxed);
+    }
+
+    ImGui::SetNextItemWidth(ImGui::GetFontSize() * 12.0f);
+    float neon = g_neon_boost.load(std::memory_order_relaxed);
+    if (ImGui::SliderFloat("Neon / Highlights Boost", &neon, 0.0f, 1.0f, "%.2f")) {
+        g_neon_boost.store(std::clamp(neon, 0.0f, 1.0f), std::memory_order_relaxed);
+        g_pp_user_override.store(true, std::memory_order_relaxed);
+    }
+
+    bool reactive = g_reactive_pulse.load(std::memory_order_relaxed);
+    if (ImGui::Checkbox("Reactive Nitro / Low Fuel Pulse", &reactive)) {
+        g_reactive_pulse.store(reactive, std::memory_order_relaxed);
+        g_pp_user_override.store(true, std::memory_order_relaxed);
+    }
+}
+
+void FillPostProcess(PostProcessParams& out) {
+    RefreshPostProcessConfig();
+    if (!g_grading_enabled.load(std::memory_order_relaxed)) {
+        out = PostProcessParams{};
+        return;
+    }
+
+    const float elapsed = ElapsedSeconds();
+    out.enabled = 1u;
+    out.grading_intensity = std::clamp(g_grading_intensity.load(std::memory_order_relaxed), 0.0f, 1.0f);
+    out.neon_boost = std::clamp(g_neon_boost.load(std::memory_order_relaxed), 0.0f, 1.0f);
+    out.nitro_intensity = 0.0f;
+    out.fuel_alert = 0.0f;
+    out.time_sec = elapsed;
+
+    if (!g_reactive_pulse.load(std::memory_order_relaxed)) {
+        return;
+    }
+
+    NeoArcadeHudState st{};
+    const bool preview = g_preview_enabled.load(std::memory_order_relaxed);
+    if (preview) {
+        st = BuildPreviewState(elapsed);
+    } else {
+        runtime_neo_arcade_hud_state(&st);
+        if (!st.enabled || !st.race_active) {
+            return;
+        }
+    }
+
+    if (st.nitro_active) {
+        const float dur = std::max(0.1f, st.nitro_duration);
+        out.nitro_intensity = std::clamp(0.45f + 0.55f * (st.nitro_remaining / dur), 0.0f, 1.0f);
+    }
+    if (st.fuel_empty) {
+        out.fuel_alert = 1.0f;
+    } else if (st.fuel < 20.0f) {
+        out.fuel_alert = std::clamp(0.40f + 0.60f * ((20.0f - st.fuel) / 20.0f), 0.40f, 1.0f);
+    }
 }
 
 } // namespace BbNeoArcadeHud
