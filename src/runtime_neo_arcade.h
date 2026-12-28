@@ -3,6 +3,10 @@
 
 #include <stddef.h>
 
+#ifdef __cplusplus
+extern "C" {
+#endif
+
 typedef struct NeoArcadeHudState {
     int enabled;
     int race_active;
@@ -25,5 +29,9 @@ int runtime_neo_arcade_start(unsigned char *image, size_t size);
 void runtime_neo_arcade_tick(void);
 float runtime_neo_arcade_speed_scale(const void *kart);
 int runtime_neo_arcade_hud_state(NeoArcadeHudState *out);
+
+#ifdef __cplusplus
+}
+#endif
 
 #endif

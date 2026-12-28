@@ -6,6 +6,7 @@
 #include <imgui_impl_dx11.h>
 #endif
 #include "bbport_graphics_tab.h"
+#include "bbport_neo_arcade_hud.h"
 
 #include <algorithm>
 #include <atomic>
@@ -2595,6 +2596,7 @@ void Menu() {
             BbSettings::Save();
         }
     }
+    BbNeoArcadeHud::DrawMenuSection();
     /* (Tacho: fin de apartado, sin barra de pestanas) */
     }
 
@@ -4565,7 +4567,8 @@ bool Visible() {
                            runtime_ranked_queue_banner(nullptr, nullptr, nullptr, nullptr, nullptr) ||
                            runtime_elimination_spectator(nullptr, 0, nullptr, nullptr, nullptr) ||
                            runtime_free_camera_legend(nullptr) || runtime_friend_rows(nullptr, 0) > 0 || runtime_online_player_card(nullptr) ||
-                           runtime_online_mode_choice(nullptr, 0, nullptr, 0, nullptr, 0));
+                           runtime_online_mode_choice(nullptr, 0, nullptr, 0, nullptr, 0) ||
+                           BbNeoArcadeHud::NeedsRender());
 }
 
 void Notify(const std::string& title, const std::string& name, const std::string& detail, int kind,
@@ -4711,6 +4714,7 @@ static void BuildFrame(u32 width, u32 height, float ms, void (*backend_new_frame
     RankedQueueBanner();   // always while searching, the port's menu open too (the user, 27/11)
     if (!menu_open) SpectatorLegend();
     if (!menu_open) FreeCameraLegend();
+    BbNeoArcadeHud::Draw(menu_open);
     if (!menu_open) FriendPictures();   // Tacho: the invite list's Discord pictures
     if (!menu_open) PlayerCard();       // Tacho: the main online menu's player card
     if (!menu_open) ModeChoicePanel();  // Tacho: the Mode Select screen's mode picture and description
