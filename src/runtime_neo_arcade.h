@@ -29,6 +29,10 @@ int runtime_neo_arcade_start(unsigned char *image, size_t size);
 void runtime_neo_arcade_tick(void);
 float runtime_neo_arcade_speed_scale(const void *kart);
 int runtime_neo_arcade_hud_state(NeoArcadeHudState *out);
+void runtime_neo_arcade_audio(float *stereo, unsigned frames);
+int runtime_neo_arcade_far_camera(void);
+float runtime_neo_arcade_steer_scale(void);
+float runtime_neo_arcade_drift_grip(const void *kart);
 
 #ifdef __cplusplus
 }

@@ -14,6 +14,7 @@
  * top, and peaks past 90% of full scale are rounded off instead of clipping. */
 #define _GNU_SOURCE
 #include "runtime.h"
+#include "runtime_neo_arcade.h"
 #include "gpu/bbgpu.h"
 #include <math.h>
 #include <stdio.h>
@@ -200,6 +201,7 @@ static int32_t output_port(int32_t handle, const void *data, int pace) {
         int add=(p==ports && p->channels>=2);
         if(add)blower_render(extra,(unsigned)p->frames);
         if(add)runtime_crossworld_sound(extra,(unsigned)p->frames);
+        if(add)runtime_neo_arcade_audio(extra,(unsigned)p->frames);
         float gain[8];
         for (int c=0;c<p->channels;++c) gain[c]=(float)p->volume[c]/VOLUME_0DB*player;
         for (size_t f=0;f<(size_t)p->frames;++f) {

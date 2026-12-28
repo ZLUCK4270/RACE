@@ -940,6 +940,7 @@ static int neutral_local_hop(unsigned char *kart, unsigned char *entity) {
     return 0;
 }
 static _Thread_local void *neutral_hop_kart;
+static _Thread_local const void *kart_motion_kart;
 
 /* e46250 reads the per-kart boost contribution and its native speed limits.
  * Scale all three for this call, then restore them; reserves never change. */
@@ -1024,10 +1025,13 @@ static void ABI kart_motion(void *kart, void *data, void *velocity) {
     if (level<0) frame_velocity_record(kart,data);
     const int altered=level<0 && wall_contact(kart,data,met);
     void *saved_hop=neutral_hop_kart;
+    const void *saved_motion_kart=kart_motion_kart;
     neutral_hop_kart=level<0 && !altered && entity==data && kart_motion_dt>0 && isfinite(kart_motion_dt) &&
                      neutral_local_hop(kart,entity) ? kart : NULL;
+    kart_motion_kart=kart;
     native_kart_motion(kart, data, velocity);
     neutral_hop_kart=saved_hop;
+    kart_motion_kart=saved_motion_kart;
     /* e46250 keeps the velocity it began with (+0xcc): the wall check (0xe91ee2) takes the boosts by it */
     if (altered) memcpy((unsigned char *)kart+0xcc,met,sizeof met);
     if (level<0) wall_sent(kart,data);
@@ -2768,7 +2772,8 @@ static void ABI angular_acceleration_timestep(TimestepRegisters *r) {
     if (!(frames>0 && frames<1) || r->ymm[4][0]!=1 ||
         !(error>threshold && threshold>0) || !isfinite(error)) return;
     const double surface=r->rax ? 1-real((const void *)r->rax,0x18) : 1;
-    const double reference=real((const void *)(r->rbp-0x74),0)*surface/frames;
+    const double steer=(double)runtime_neo_arcade_steer_scale();
+    const double reference=real((const void *)(r->rbp-0x74),0)*surface/frames*steer;
     if (!(reference>0) || !isfinite(reference)) return;
     double remaining=0;
     if (reference<threshold) {
@@ -3278,14 +3283,23 @@ static void install_camera_timestep(unsigned char *image, unsigned char *code) {
 
 static float ABI lateral_retention(float retention, float dt) {
     const float cap=motion_lateral_cap;motion_lateral_cap=1;
-    if(ground_lateral_pending) {ground_lateral_pending=0;return ground_lateral_factor;}
-    const float frames=timestep_frames();
-    if (!(dt>0) || !isfinite(dt) || !(frames<1)) return retention;
-    if (cap>1 && isfinite(cap) && retention>=0 && isfinite(retention))
-        /* The native divisor was removed in ground_speed_project; fold it into the
-         * per-frame decay once, otherwise cap is re-applied every frame and speed grows. */
-        return powf(retention/cap,frames);
-    return retention>0 && retention<1 ? powf(retention,frames) : retention;
+    float out;
+    if(ground_lateral_pending) {
+        ground_lateral_pending=0;
+        out=ground_lateral_factor;
+    } else {
+        const float frames=timestep_frames();
+        if (!(dt>0) || !isfinite(dt) || !(frames<1)) out=retention;
+        else if (cap>1 && isfinite(cap) && retention>=0 && isfinite(retention))
+            /* The native divisor was removed in ground_speed_project; fold it into the
+             * per-frame decay once, otherwise cap is re-applied every frame and speed grows. */
+            out=powf(retention/cap,frames);
+        else out=retention>0 && retention<1 ? powf(retention,frames) : retention;
+    }
+    const float grip=runtime_neo_arcade_drift_grip(kart_motion_kart);
+    if (grip!=1.0f && out>0.0f && out<1.0f && isfinite(out))
+        return powf(out,grip);
+    return out;
 }
 
 static float ABI wheel_blend(float weight, float dt) {

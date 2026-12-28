@@ -32,6 +32,11 @@ extern float rr_race_clock(void);
 #define LOW_FUEL_THRESHOLD 20.0f
 #define NITRO_MIN_FUEL 5.0f
 #define REF_SPEED 2000.0f
+#define MUSIC_SAMPLE_RATE 48000u
+#define MUSIC_MAX_BYTES (128u * 1024u * 1024u)
+#define MUSIC_FADE_SECONDS 0.8f
+#define MUSIC_DUCK_SECONDS 0.25f
+#define MUSIC_PAUSE_GAIN 0.35f
 
 /* PlayStation Pad BTN_* bits (must match src/runtime_pad.c). */
 enum {
@@ -64,7 +69,18 @@ typedef struct NeoArcadeConfig {
     float pit_max;
     float pit_refuel_rate;
     int pit_nitro_refill;
+    int music_enabled;
+    float music_vol;
+    int far_camera;
+    float steer_scale;
+    float drift_grip;
 } NeoArcadeConfig;
+
+typedef struct WavTrack {
+    int16_t *pcm16;
+    float *pcm32;
+    size_t frame_count;
+} WavTrack;
 
 static NaResolveHandle resolve_handle;
 static NaPlaySound play_sound;
@@ -93,10 +109,23 @@ static int prev_lap;
 static float prev_spline;
 static uint32_t prev_buttons;
 
-/* Cross-thread state for runtime_race_options.c speed scaling. */
+/* Cross-thread state for runtime_race_options.c, runtime_audio.c, and runtime_tacho_options.c. */
 static int active_enabled;
 static void *local_entity;
 static uint32_t applied_speed_scale_bits;
+static int music_enabled_atomic;
+static uint32_t music_vol_bits;
+static int far_camera_atomic;
+static uint32_t steer_scale_bits;
+static uint32_t drift_grip_bits;
+static int audio_race_active;
+static int audio_paused;
+
+/* Lazy-loaded custom synthwave WAV loops (audio thread reads lock-free after load). */
+static pthread_mutex_t audio_load_lock = PTHREAD_MUTEX_INITIALIZER;
+static int tracks_loaded;
+static WavTrack menu_track;
+static WavTrack race_track;
 
 /* Thread-safe HUD snapshot for Fase 2 ImGui overlay. */
 static pthread_mutex_t hud_lock = PTHREAD_MUTEX_INITIALIZER;
@@ -176,6 +205,7 @@ static uint32_t parse_nitro_button(const char *name) {
 }
 
 static void default_config(NeoArcadeConfig *out) {
+    memset(out, 0, sizeof *out);
     out->enabled           = 0;
     out->nitro_mask        = NA_BTN_L3;
     out->nitro_max_charges = 3;
@@ -188,6 +218,21 @@ static void default_config(NeoArcadeConfig *out) {
     out->pit_max           = 0.04f;
     out->pit_refuel_rate   = 45.0f;
     out->pit_nitro_refill  = 1;
+    out->music_enabled     = 0;
+    out->music_vol         = 0.75f;
+    out->far_camera        = 0;
+    out->steer_scale       = 1.00f;
+    out->drift_grip        = 1.00f;
+}
+
+static void publish_config_atomics(void) {
+    const int on = cfg.enabled ? 1 : 0;
+    __atomic_store_n(&music_enabled_atomic, (on && cfg.music_enabled) ? 1 : 0, __ATOMIC_RELEASE);
+    __atomic_store_n(&music_vol_bits, float_to_bits(cfg.music_vol), __ATOMIC_RELEASE);
+    __atomic_store_n(&far_camera_atomic, (on && cfg.far_camera) ? 1 : 0, __ATOMIC_RELEASE);
+    __atomic_store_n(&steer_scale_bits, float_to_bits(on ? cfg.steer_scale : 1.0f), __ATOMIC_RELEASE);
+    __atomic_store_n(&drift_grip_bits, float_to_bits(on ? cfg.drift_grip : 1.0f), __ATOMIC_RELEASE);
+    __atomic_store_n(&active_enabled, on, __ATOMIC_RELEASE);
 }
 
 static void load_config(void) {
@@ -232,6 +277,16 @@ static void load_config(void) {
                 fresh.pit_refuel_rate = clampf((float)atof(val), 5.0f, 200.0f);
             } else if (strcmp(key, "neo_arcade_pit_nitro_refill") == 0) {
                 fresh.pit_nitro_refill = clampi(atoi(val), 0, 10);
+            } else if (strcmp(key, "neo_arcade_music") == 0) {
+                fresh.music_enabled = atoi(val) != 0 ? 1 : 0;
+            } else if (strcmp(key, "neo_arcade_music_vol") == 0) {
+                fresh.music_vol = clampf((float)atof(val), 0.0f, 1.0f);
+            } else if (strcmp(key, "neo_arcade_far_camera") == 0) {
+                fresh.far_camera = atoi(val) != 0 ? 1 : 0;
+            } else if (strcmp(key, "neo_arcade_steer_scale") == 0) {
+                fresh.steer_scale = clampf((float)atof(val), 0.70f, 1.45f);
+            } else if (strcmp(key, "neo_arcade_drift_grip") == 0) {
+                fresh.drift_grip = clampf((float)atof(val), 0.70f, 1.45f);
             }
         }
         fclose(f);
@@ -247,12 +302,18 @@ static void load_config(void) {
     const int changed = !cfg_loaded || memcmp(&cfg, &fresh, sizeof cfg) != 0;
     cfg = fresh;
     cfg_loaded = 1;
+    if (installed) {
+        publish_config_atomics();
+    }
     if (changed) {
         printf("Neo-Arcade: mode=%d charges=%d dur=%.2fs scale=%.2f burn=%.2f%%/s "
-               "nitro_mult=%.2f empty=%.2f pit=[%.2f..%.2f] refuel=%.1f%%/s refill=%d\n",
+               "nitro_mult=%.2f empty=%.2f pit=[%.2f..%.2f] refuel=%.1f%%/s refill=%d "
+               "music=%d(%.2f) far_cam=%d steer=%.2f grip=%.2f\n",
                cfg.enabled, cfg.nitro_max_charges, cfg.nitro_duration, cfg.nitro_scale,
                cfg.fuel_burn, cfg.nitro_burn_mult, cfg.empty_scale,
-               cfg.pit_min, cfg.pit_max, cfg.pit_refuel_rate, cfg.pit_nitro_refill);
+               cfg.pit_min, cfg.pit_max, cfg.pit_refuel_rate, cfg.pit_nitro_refill,
+               cfg.music_enabled, cfg.music_vol, cfg.far_camera,
+               cfg.steer_scale, cfg.drift_grip);
     }
 }
 
@@ -355,6 +416,9 @@ int runtime_neo_arcade_start(unsigned char *image, size_t size) {
 
     installed = 0;
     applied_speed_scale_bits = float_to_bits(1.0f);
+    steer_scale_bits = float_to_bits(1.0f);
+    drift_grip_bits = float_to_bits(1.0f);
+    music_vol_bits = float_to_bits(0.75f);
     if (!image || size < 0x2ad4b78u) return 1;
 
     if (memcmp(image + 0xf351b0u, finish_prologue, sizeof finish_prologue) == 0) {
@@ -385,6 +449,7 @@ int runtime_neo_arcade_start(unsigned char *image, size_t size) {
 
     load_config();
     installed = 1;
+    publish_config_atomics();
     printf("Neo-Arcade: ready (%s 1.21, neo_arcade_mode=%d, sfx=%s)\n",
            game_eu ? "EU" : "USA", cfg.enabled, play_sound ? "on" : "off");
     return 1;
@@ -397,6 +462,8 @@ void runtime_neo_arcade_tick(void) {
         race_seen = NULL;
         racer_seen = NULL;
         clock_seen = 0.0f;
+        __atomic_store_n(&audio_race_active, 0, __ATOMIC_RELAXED);
+        __atomic_store_n(&audio_paused, 0, __ATOMIC_RELAXED);
         publish_speed_state(0, NULL, 1.0f);
         NeoArcadeHudState off;
         memset(&off, 0, sizeof off);
@@ -414,6 +481,8 @@ void runtime_neo_arcade_tick(void) {
         race_seen = NULL;
         racer_seen = NULL;
         clock_seen = 0.0f;
+        __atomic_store_n(&audio_race_active, 0, __ATOMIC_RELAXED);
+        __atomic_store_n(&audio_paused, 0, __ATOMIC_RELAXED);
         publish_speed_state(1, NULL, 1.0f);
         NeoArcadeHudState idle;
         memset(&idle, 0, sizeof idle);
@@ -443,6 +512,9 @@ void runtime_neo_arcade_tick(void) {
                              ? (game_clock - clock_seen)
                              : 0.0f;
     clock_seen = game_clock;
+    __atomic_store_n(&audio_race_active, finished ? 0 : 1, __ATOMIC_RELAXED);
+    __atomic_store_n(&audio_paused, (!finished && raw_dt == 0.0f && game_clock > 0.5f) ? 1 : 0,
+                     __ATOMIC_RELAXED);
 
     const uint32_t buttons = bbgpu_overlay_captures_input() ? 0u : runtime_pad_host_buttons();
     const int nitro_edge = ((buttons & cfg.nitro_mask) != 0u) &&
@@ -557,4 +629,244 @@ int runtime_neo_arcade_hud_state(NeoArcadeHudState *out) {
     *out = hud_state;
     pthread_mutex_unlock(&hud_lock);
     return out->enabled;
+}
+
+static uint16_t rd_u16_le(const unsigned char *b) {
+    return (uint16_t)((uint16_t)b[0] | ((uint16_t)b[1] << 8));
+}
+
+static uint32_t rd_u32_le(const unsigned char *b) {
+    return (uint32_t)b[0] | ((uint32_t)b[1] << 8) |
+           ((uint32_t)b[2] << 16) | ((uint32_t)b[3] << 24);
+}
+
+static void resolve_data_dir(char *out, size_t out_size) {
+    const char *env_data = getenv("BB_DATA_DIR");
+    if (env_data && *env_data) {
+        snprintf(out, out_size, "%s", env_data);
+        return;
+    }
+    const char *env_cfg = getenv("BB_CONFIG");
+    if (env_cfg && *env_cfg) {
+        const char *slash = strrchr(env_cfg, '/');
+        const char *bslash = strrchr(env_cfg, '\\');
+        const char *sep = slash > bslash ? slash : bslash;
+        if (sep && sep > env_cfg) {
+            size_t len = (size_t)(sep - env_cfg);
+            if (len >= out_size) len = out_size - 1u;
+            memcpy(out, env_cfg, len);
+            out[len] = '\0';
+            return;
+        }
+    }
+    snprintf(out, out_size, "data");
+}
+
+static void load_wav_track(const char *path, WavTrack *track, const char *label) {
+    FILE *f = fopen(path, "rb");
+    if (!f) {
+        printf("Neo-Arcade music: %s not found (%s); staying silent\n", label, path);
+        return;
+    }
+
+    unsigned char header[12];
+    if (fread(header, 1, sizeof header, f) != sizeof header ||
+        memcmp(header, "RIFF", 4) != 0 || memcmp(header + 8, "WAVE", 4) != 0) {
+        printf("Neo-Arcade music: %s is not a valid RIFF/WAVE file (%s); skipped\n", label, path);
+        fclose(f);
+        return;
+    }
+
+    int have_fmt = 0;
+    uint16_t audio_fmt = 0;
+    uint16_t channels = 0;
+    uint32_t sample_rate = 0;
+    uint16_t bits = 0;
+    long data_offset = 0;
+    uint32_t data_size = 0;
+
+    unsigned char chunk_hdr[8];
+    while (fread(chunk_hdr, 1, sizeof chunk_hdr, f) == sizeof chunk_hdr) {
+        const uint32_t chunk_size = rd_u32_le(chunk_hdr + 4);
+        if (memcmp(chunk_hdr, "fmt ", 4) == 0 && chunk_size >= 16u) {
+            unsigned char fmt[16];
+            if (fread(fmt, 1, sizeof fmt, f) != sizeof fmt) break;
+            audio_fmt   = rd_u16_le(fmt + 0);
+            channels    = rd_u16_le(fmt + 2);
+            sample_rate = rd_u32_le(fmt + 4);
+            bits        = rd_u16_le(fmt + 14);
+            have_fmt = 1;
+            const uint32_t rem = chunk_size - 16u;
+            const uint32_t skip = rem + (chunk_size & 1u);
+            if (skip > 0u && fseek(f, (long)skip, SEEK_CUR) != 0) break;
+        } else if (memcmp(chunk_hdr, "data", 4) == 0) {
+            data_offset = ftell(f);
+            data_size = chunk_size;
+            break;
+        } else {
+            const uint32_t skip = chunk_size + (chunk_size & 1u);
+            if (fseek(f, (long)skip, SEEK_CUR) != 0) break;
+        }
+    }
+
+    const int is_pcm16 = (audio_fmt == 1u && bits == 16u);
+    const int is_f32   = (audio_fmt == 3u && bits == 32u);
+    if (!have_fmt || data_offset <= 0 || data_size == 0u ||
+        channels != 2u || sample_rate != MUSIC_SAMPLE_RATE || (!is_pcm16 && !is_f32)) {
+        printf("Neo-Arcade music: %s unsupported WAV format (fmt=%u ch=%u hz=%u bits=%u); "
+               "need 48 kHz stereo PCM16 or float32\n",
+               label, (unsigned)audio_fmt, (unsigned)channels,
+               (unsigned)sample_rate, (unsigned)bits);
+        fclose(f);
+        return;
+    }
+
+    const uint32_t bytes_per_frame = is_pcm16 ? 4u : 8u;
+    if (data_size > MUSIC_MAX_BYTES) {
+        printf("Neo-Arcade music: %s exceeds 128 MiB limit (%u bytes); skipped\n",
+               label, (unsigned)data_size);
+        fclose(f);
+        return;
+    }
+
+    const size_t frames = (size_t)(data_size / bytes_per_frame);
+    const size_t read_bytes = frames * (size_t)bytes_per_frame;
+    if (frames == 0u || fseek(f, data_offset, SEEK_SET) != 0) {
+        fclose(f);
+        return;
+    }
+
+    void *buf = malloc(read_bytes);
+    if (!buf) {
+        printf("Neo-Arcade music: %s out of memory (%zu bytes); skipped\n", label, read_bytes);
+        fclose(f);
+        return;
+    }
+
+    const size_t got = fread(buf, 1, read_bytes, f);
+    fclose(f);
+    if (got != read_bytes) {
+        free(buf);
+        printf("Neo-Arcade music: %s truncated read (%zu/%zu bytes); skipped\n",
+               label, got, read_bytes);
+        return;
+    }
+
+    if (is_pcm16) track->pcm16 = (int16_t *)buf;
+    else          track->pcm32 = (float *)buf;
+    track->frame_count = frames;
+    printf("Neo-Arcade music: loaded %s (%zu frames, %.1fs, %s)\n",
+           label, frames, (double)frames / (double)MUSIC_SAMPLE_RATE,
+           is_pcm16 ? "PCM16" : "float32");
+}
+
+static void ensure_music_loaded(void) {
+    if (__atomic_load_n(&tracks_loaded, __ATOMIC_ACQUIRE)) return;
+    if (pthread_mutex_trylock(&audio_load_lock) != 0) return;
+    if (!__atomic_load_n(&tracks_loaded, __ATOMIC_RELAXED)) {
+        char data_dir[512];
+        char path[640];
+        resolve_data_dir(data_dir, sizeof data_dir);
+        snprintf(path, sizeof path, "%s/neo_arcade_music/menu.wav", data_dir);
+        load_wav_track(path, &menu_track, "menu.wav");
+        snprintf(path, sizeof path, "%s/neo_arcade_music/race.wav", data_dir);
+        load_wav_track(path, &race_track, "race.wav");
+        __atomic_store_n(&tracks_loaded, 1, __ATOMIC_RELEASE);
+    }
+    pthread_mutex_unlock(&audio_load_lock);
+}
+
+static inline float move_toward(float cur, float target, float step) {
+    if (cur < target) {
+        const float next = cur + step;
+        return next > target ? target : next;
+    }
+    if (cur > target) {
+        const float next = cur - step;
+        return next < target ? target : next;
+    }
+    return cur;
+}
+
+static inline void sample_track(const WavTrack *tr, size_t *pos, float *out_l, float *out_r) {
+    if (!tr->frame_count) {
+        *out_l = 0.0f;
+        *out_r = 0.0f;
+        return;
+    }
+    const size_t i = *pos;
+    if (tr->pcm16) {
+        *out_l = (float)tr->pcm16[2u * i] * (1.0f / 32768.0f);
+        *out_r = (float)tr->pcm16[2u * i + 1u] * (1.0f / 32768.0f);
+    } else {
+        *out_l = tr->pcm32[2u * i];
+        *out_r = tr->pcm32[2u * i + 1u];
+    }
+    size_t next = i + 1u;
+    if (next >= tr->frame_count) next = 0u;
+    *pos = next;
+}
+
+void runtime_neo_arcade_audio(float *stereo, unsigned frames) {
+    if (!__atomic_load_n(&active_enabled, __ATOMIC_RELAXED) ||
+        !__atomic_load_n(&music_enabled_atomic, __ATOMIC_RELAXED) ||
+        !stereo || !frames) {
+        return;
+    }
+    if (!__atomic_load_n(&tracks_loaded, __ATOMIC_ACQUIRE)) {
+        ensure_music_loaded();
+        if (!__atomic_load_n(&tracks_loaded, __ATOMIC_ACQUIRE)) return;
+    }
+    if (!menu_track.frame_count && !race_track.frame_count) return;
+
+    const float vol = bits_to_float(__atomic_load_n(&music_vol_bits, __ATOMIC_RELAXED));
+    const int in_race = __atomic_load_n(&audio_race_active, __ATOMIC_RELAXED);
+    const int paused = __atomic_load_n(&audio_paused, __ATOMIC_RELAXED);
+
+    const float target_menu = in_race ? 0.0f : 1.0f;
+    const float target_race = in_race ? 1.0f : 0.0f;
+    const float target_duck = paused ? MUSIC_PAUSE_GAIN : 1.0f;
+    const float fade_step = 1.0f / (MUSIC_FADE_SECONDS * (float)MUSIC_SAMPLE_RATE);
+    const float duck_step = 1.0f / (MUSIC_DUCK_SECONDS * (float)MUSIC_SAMPLE_RATE);
+
+    static float menu_gain = 1.0f;
+    static float race_gain = 0.0f;
+    static float duck_gain = 1.0f;
+    static size_t menu_pos;
+    static size_t race_pos;
+
+    for (unsigned f = 0; f < frames; ++f) {
+        menu_gain = move_toward(menu_gain, target_menu, fade_step);
+        race_gain = move_toward(race_gain, target_race, fade_step);
+        duck_gain = move_toward(duck_gain, target_duck, duck_step);
+
+        float ml = 0.0f, mr = 0.0f, rl = 0.0f, rr = 0.0f;
+        if (menu_gain > 0.0001f && menu_track.frame_count) {
+            sample_track(&menu_track, &menu_pos, &ml, &mr);
+        }
+        if (race_gain > 0.0001f && race_track.frame_count) {
+            sample_track(&race_track, &race_pos, &rl, &rr);
+        }
+        const float master = vol * duck_gain;
+        stereo[2u * f]      += (ml * menu_gain + rl * race_gain) * master;
+        stereo[2u * f + 1u] += (mr * menu_gain + rr * race_gain) * master;
+    }
+}
+
+int runtime_neo_arcade_far_camera(void) {
+    return (__atomic_load_n(&active_enabled, __ATOMIC_RELAXED) &&
+            __atomic_load_n(&far_camera_atomic, __ATOMIC_RELAXED)) ? 1 : 0;
+}
+
+float runtime_neo_arcade_steer_scale(void) {
+    if (!__atomic_load_n(&active_enabled, __ATOMIC_RELAXED)) return 1.0f;
+    return bits_to_float(__atomic_load_n(&steer_scale_bits, __ATOMIC_RELAXED));
+}
+
+float runtime_neo_arcade_drift_grip(const void *kart) {
+    if (!__atomic_load_n(&active_enabled, __ATOMIC_RELAXED) || !kart) return 1.0f;
+    void *entity = rd_ptr(kart, 0x18);
+    void *target = __atomic_load_n(&local_entity, __ATOMIC_RELAXED);
+    if (!entity || entity != target) return 1.0f;
+    return bits_to_float(__atomic_load_n(&drift_grip_bits, __ATOMIC_RELAXED));
 }

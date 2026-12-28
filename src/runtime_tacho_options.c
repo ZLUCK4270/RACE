@@ -12,6 +12,7 @@
  * SPDX-License-Identifier: GPL-2.0-or-later */
 #define _GNU_SOURCE
 #include "runtime_replay_internal.h"
+#include "runtime_neo_arcade.h"
 #include <pthread.h>
 #include <stdio.h>
 #include <string.h>
@@ -68,7 +69,8 @@ static void write_byte(unsigned char *at, unsigned char value) {
 
 static void apply(const unsigned char *bytes) {
     unsigned char *camera = rr_game(FAR_CAMERA_SITE);
-    if (camera[-7] == 0x41 && camera[-6] == 0x83 && camera[-5] == 0xbf) write_byte(camera, bytes[0] ? 1 : 0);
+    const unsigned char want = (bytes[0] || runtime_neo_arcade_far_camera()) ? 1 : 0;
+    if (camera[-7] == 0x41 && camera[-6] == 0x83 && camera[-5] == 0xbf) write_byte(camera, want);
 }
 
 static void *watch(void *unused) {
@@ -77,12 +79,18 @@ static void *watch(void *unused) {
     unsigned char seen[OPTIONS] = {0, 1, 1, 1, 0, 1, 1};   /* CNK's parts, the game's own online menus and the loadouts, until the player changes one */
     load(seen);
     memcpy(live, seen, OPTIONS);
+    int seen_neo_cam = runtime_neo_arcade_far_camera();
     apply(seen);
-    printf("Tacho options: far camera %d\n", seen[0]);
+    printf("Tacho options: far camera %d (neo_arcade=%d)\n", seen[0], seen_neo_cam);
     fflush(stdout);
     for (;;) {
         usleep(200000);
         runtime_loadouts_keep();
+        const int neo_cam = runtime_neo_arcade_far_camera();
+        if (neo_cam != seen_neo_cam) {
+            seen_neo_cam = neo_cam;
+            apply(seen);
+        }
         if (!memcmp(live, seen, OPTIONS)) continue;
         memcpy(seen, live, OPTIONS);
         for (int i = 0; i < OPTIONS; i++) seen[i] = i == 4 ? (seen[i] <= 2 ? seen[i] : 0) : seen[i] ? 1 : 0;
