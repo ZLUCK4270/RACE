@@ -23,6 +23,7 @@ void runtime_stutter_frame(const char *where);
 #include "runtime_net_ping.h"
 #include "runtime_clan_tags.h"
 #include "runtime.h"
+#include "runtime_neo_arcade.h"
 
 #include <math.h>
 #include <stdio.h>
@@ -3160,6 +3161,7 @@ void ABI runtime_replay_tick(void) {
     STUTTER_TIMED("loading tips", runtime_tips_tick());
     STUTTER_TIMED("N.Sane", runtime_nsane_tick());
     STUTTER_TIMED("reserves bar", runtime_reserves_bar_tick());
+    STUTTER_TIMED("neo arcade", runtime_neo_arcade_tick());
     STUTTER_TIMED("apply looks", apply_look());   /* every frame, loads too: the map start reads them */
     char *frame = rr_ptr(RR_D_FRAME);
     const int number = frame ? RR_AT(frame, 0x20, int32_t) : 0;

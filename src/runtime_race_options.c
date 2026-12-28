@@ -1,6 +1,7 @@
 /* Shared native race options, including offline menus. */
 #define _GNU_SOURCE
 #include "runtime.h"
+#include "runtime_neo_arcade.h"
 #include "runtime_tt_reference.h"
 #include "runtime_ai_catchup.h"
 #include <stdio.h>
@@ -669,7 +670,7 @@ static float kart_speed_scale(void *kart, int level, int itemless) {
 static float kart_base_speed_scale(void *kart,int level,int itemless) {
     float scale=(level>=0 ? kart_speed_scale(kart,level,itemless) : 1)*(1+catchup_for_kart(kart));
     if (itemless && level>=2 && !((unsigned char *)kart)[0x214]) scale*=1.10f+.03f*(level-2);
-    return scale;
+    return scale * runtime_neo_arcade_speed_scale(kart);
 }
 
 typedef struct {
